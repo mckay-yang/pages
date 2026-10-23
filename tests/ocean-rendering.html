@@ -1,0 +1,162 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Ocean rendering regression</title>
+<style>canvas { width: 800px; height: 500px; } pre { white-space: pre-wrap; }</style>
+<canvas id="ocean"></canvas><pre id="result">Running…</pre>
+<script src="../docs/ocean.js"></script>
+<script>
+window.testDone = (async () => {
+  const results = [], assert = (condition, name) => {
+    results.push({name, pass: !!condition});
+    if(!condition) throw new Error(name);
+  };
+  const canvas = document.querySelector('canvas'), ocean = new AsciiOcean(canvas);
+  const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+  try {
+    assert(!window.ForegroundMotion && !document.querySelector('main'), 'Ocean loads independently of application controls');
+    assert(ocean.running, 'Standalone ocean starts when the document is visible');
+    // Override only this instance's media-query result, then use its real listener.
+    const setReducedMotion = value => {
+      Object.defineProperty(ocean.motion, 'matches', { configurable: true, value });
+      ocean.motion.dispatchEvent(new Event('change'));
+    };
+    setReducedMotion(true);
+    const reducedTime = ocean.world.time;
+    assert(ocean.status === 'reduced-motion' && ocean.raf === 0, 'Reduced motion suspends drawing without losing playback intent');
+    await wait(150);
+    assert(ocean.world.time === reducedTime, 'Reduced motion leaves a still scene');
+    setReducedMotion(false);
+    await wait(200);
+    assert(ocean.world.time > reducedTime, 'Disabling reduced motion resumes playback');
+    ocean.stop();
+    const renderer = ocean.renderer, world = ocean.world, ctx = canvas.getContext('2d');
+    const pixels = () => ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    // Let browsers choose their readback backend before taking a reference image.
+    pixels(); pixels(); pixels();
+    const animals = { sharks: world.sharks, fish: world.fish };
+    const empty = () => {
+      world.sharks = []; world.fish = []; world.events = [];
+      renderer.energy.fill(0); renderer.energyTmp.fill(0); renderer.heat.fill(0);
+      renderer.render(world, 0);
+    };
+    empty(); const expected = pixels();
+    Object.assign(world, animals); renderer.render(world, 0);
+    const occupied = pixels();
+    assert(occupied.some((value, i) => value !== expected[i]), 'Scene contains visible animals');
+    // v0.1.4 loses the only opaque background if this detached backing store resets.
+    if(renderer.bg) renderer.bg.width = renderer.bg.width;
+    empty();
+    // GPU/CPU readback paths can round antialiased grid edges by one color level.
+    const cleared = pixels(), staleChannels = cleared.reduce((n, value, i) => n + (Math.abs(value-expected[i]) > 2), 0);
+    results.push({staleChannels});
+    assert(staleChannels === 0, 'Old glyphs clear even after cached backing-store loss');
+    Object.assign(world, animals);
+    const sameShark = world.sharks[0], time = world.time;
+    ocean.start();
+    const lost = new Event('contextlost', { cancelable: true }); canvas.dispatchEvent(lost);
+    assert(!lost.defaultPrevented, '2D restoration is not canceled');
+    await wait(150);
+    assert(world.time === time && ocean.raf === 0, 'Lost context suspends animation scheduling');
+    // Reset the actual 2D state as the browser does before contextrestored.
+    canvas.width = canvas.width; canvas.dispatchEvent(new Event('contextrestored'));
+    assert(world.sharks[0] === sameShark && world.time === time, 'Restoration preserves animals and simulation time');
+    await wait(200);
+    assert(world.time > time, 'Restored context resumes animation');
+    ocean.stop();
+    canvas.dispatchEvent(new Event('contextlost')); canvas.dispatchEvent(new Event('contextrestored'));
+    assert(ocean.raf === 0 && !ocean.running, 'Restoration does not restart a suspended ocean');
+    ocean.start();
+    await wait(11000);
+    assert(ocean.world.time > time + 1, 'Animation continues beyond the reported 4–10 second failure window');
+    const rect = canvas.getBoundingClientRect();
+    const position = { pointerId: 1, isPrimary: true, button: 0, clientX: rect.left + 30, clientY: rect.top + 40, bubbles: true };
+    canvas.dispatchEvent(new PointerEvent('pointerdown', position));
+    canvas.dispatchEvent(new PointerEvent('pointerup', position));
+    assert(world.events.some(event => event.kind === 'splash' && event.x === 30 && event.y === 40), 'Embedded ocean uses canvas-local pointer coordinates');
+    world.events.length = 0;
+    canvas.dispatchEvent(new PointerEvent('pointerdown', position));
+    canvas.dispatchEvent(new PointerEvent('pointermove', { ...position, clientX: position.clientX + 20 }));
+    canvas.dispatchEvent(new PointerEvent('pointerup', { ...position, clientX: position.clientX + 20 }));
+    assert(world.events.length === 0, 'Dragging does not create a splash');
+
+    const tap = (x, y, target = canvas) => {
+      const point = { ...position, pointerType: 'touch', clientX: rect.left + x, clientY: rect.top + y };
+      target.dispatchEvent(new PointerEvent('pointerdown', point));
+      target.dispatchEvent(new PointerEvent('pointerup', point));
+    };
+    const button = document.body.appendChild(document.createElement('button'));
+    tap(350, 250, button);
+    button.remove();
+    setReducedMotion(true);
+    tap(350, 250);
+    setReducedMotion(false);
+    assert(ocean.diagnostics.splashes === 1, 'Buttons, drags and reduced motion do not disturb the water');
+
+    // Control the starting positions so the test measures actual displacement.
+    world.ripples.length = 0;
+    world.pointer.active = false;
+    const fish = (x, vx) => ({ ...animals.fish[0], x, y: 250, vx, vy: 0, alive: true, alarm: 0, phase: Math.PI / 2 });
+    const left = fish(290, 40), right = fish(410, -40), hit = fish(350, 30), far = fish(710, -30);
+    world.fish = [left, right, hit, far];
+    world.sharks = [];
+    tap(350, 250);
+    assert(left.vx < 0 && right.vx > 0 && hit.vy > 0 && far.vx === -30 && !far.alarm, 'Touch turns nearby fish away, including a direct hit, and leaves distant fish alone');
+    const advance = frames => { for (let i = 0; i < frames; i++) world.step(1 / 60); };
+    advance(15);
+    renderer.energy.fill(0);
+    renderer.render(world, 1 / 60);
+    const crest = renderer.cellIndex(350 + 86, 250);
+    assert(renderer.energyTmp[crest] > 1 && renderer.energy[crest] < 0.45, 'The expanding crest does not accumulate in the wake');
+    advance(15);
+    assert(left.x < 250 && right.x > 450 && hit.y > 290, 'The fish continue swimming outwards after release');
+    advance(50);
+    assert(!world.ripples.length && left.alarm < 1, 'The splash subsides and the school calms down');
+
+    const shark = animals.sharks[0];
+    world.sharks = [shark];
+    world.fish = [];
+    Object.assign(shark, { heading: 0, speed: 30, hunger: 0, target: null });
+    for (let k = 0; k < shark.nodes.length; k += 2) {
+      shark.nodes[k] = 240 - shark.length * k / (shark.nodes.length - 2);
+      shark.nodes[k + 1] = 170;
+    }
+    tap(240, 200);
+    advance(1);
+    assert(shark.heading < 0 && shark.heading > -0.1, 'Shark starts a gradual turn away from a nearby tap');
+    advance(29);
+    assert(shark.nodes[1] < 150 && shark.speed > 60, 'Shark swims away along its turning arc');
+    advance(50);
+    assert(!shark.escape, 'Shark resumes normal steering after the splash');
+    for (let i = 0; i < 20; i++) tap(310 + i, 100);
+    assert(world.ripples.length === 4, 'Rapid taps keep only four active waves');
+    world.sharks = animals.sharks;
+    world.fish = animals.fish;
+    renderer.render(world, 0);
+
+    window.dispatchEvent(new Event('pagehide'));
+    assert(ocean.status === 'stopped' && ocean.raf === 0, 'Pagehide pauses the standalone ocean');
+    window.dispatchEvent(new Event('pageshow'));
+    assert(ocean.status === 'playing', 'Pageshow resumes the standalone ocean');
+    ocean.destroy();
+    const finalTime = world.time, finalFrames = ocean.diagnostics.frames;
+    const finalRestores = ocean.diagnostics.contextRestores;
+    ocean.destroy(); ocean.start(); ocean.resize(true);
+    window.dispatchEvent(new Event('pageshow'));
+    window.dispatchEvent(new Event('resize'));
+    document.dispatchEvent(new Event('visibilitychange'));
+    canvas.dispatchEvent(new Event('contextlost'));
+    canvas.dispatchEvent(new Event('contextrestored'));
+    setReducedMotion(false);
+    canvas.dispatchEvent(new PointerEvent('pointerdown', position));
+    canvas.dispatchEvent(new PointerEvent('pointerup', position));
+    await wait(150);
+    assert(ocean.status === 'destroyed' && ocean.raf === 0, 'Destroy is final and idempotent');
+    assert(world.time === finalTime && ocean.diagnostics.frames === finalFrames, 'Destroyed ocean does not render or resume');
+    assert(ocean.diagnostics.contextRestores === finalRestores && world.events.length === 0, 'Destroy removes context, input, media-query and page listeners');
+  } catch(error) { results.push({error: error.message}); }
+  finally { ocean.destroy(); }
+  window.testResults = results;
+  document.querySelector('#result').textContent = JSON.stringify(results, null, 2);
+  return results;
+})();
+</script>
